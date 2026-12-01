@@ -1,6 +1,6 @@
 # Lab 02 Submission — ITMS 544 Cloud Security
 
-Marco A. Siles | Graduate submission | November 21, 2026
+Marco A. Siles | Graduate submission | November 30, 2026
 
 ## Q1. State is a secret
 
@@ -53,7 +53,7 @@ Storing a Terraform-generated value in an external secret store does not erase t
 
 A signed JWT has a header, a payload, and a signature. The header contains signing metadata such as the algorithm and key ID. The payload contains claims. The signature protects integrity and authenticity. No segment of the signed access token is encrypted by the JWT format used here. The header and payload are Base64URL-encoded.
 
-The lab's `verify_jwt` checks that Cognito is configured and that the token has three segments. It obtains the signing key from the pool's JWKS and verifies the signature with RS256. It enforces the expected issuer, requires `exp`, `iat`, `iss`, and `sub`, and rejects expired tokens. It also checks `token_use == "access"`, matches the `client_id` to the web app client, and requires the administrator group when configured. The signature check prevents acceptance of claims altered after issuance. The token-use check prevents treating an ID token as API authorization. I successfully signed into the live application with MFA, but I did not record a separate decoded H3 token. These checks are based on the supplied implementation. [1, 9]
+The lab's `verify_jwt` checks that Cognito is configured and that the token has three segments. It obtains the signing key from the pool's JWKS and verifies the signature with RS256. It enforces the expected issuer, requires `exp`, `iat`, `iss`, and `sub`, and rejects expired tokens. It also checks `token_use == "access"`, matches the `client_id` to the web app client, and requires the administrator group when configured. The signature check prevents acceptance of claims altered after issuance. The token-use check prevents treating an ID token as API authorization. During the lab, I experienced difficulties with the login process, although I eventually accessed the application using MFA. I did not record a separate decoded H3 token. After reviewing the source code, I improved authentication error logging and modified the private services to reject requests when Cognito is not configured. These modifications are described in the Code Defects and Corrections section. [1, 9]
 
 ## Q8. The limits of a bearer token (Explore)
 
@@ -86,9 +86,108 @@ Session Manager session API activity can be audited through CloudTrail, includin
 
 ## Additional lab observations
 
-- H1 returned HTTP 200 over HTTPS. Plain HTTP to port 8443 received no HTTP response. Ports 22, 5001, and 8080 were unreachable in my checks, and I found corresponding TCP `REJECT` records in the web instance's VPC Flow Logs. Six failed login submissions returned HTTP 200. The expected HTTP 429 was not observed. Separate in-memory counters in the Gunicorn workers are a possible explanation.
+- H1 returned HTTP 200 over HTTPS. Plain HTTP to port 8443 received no HTTP response. Ports 22, 5001, and 8080 were unreachable in my checks, and I found corresponding TCP `REJECT` records in the web instance's VPC Flow Logs. Six failed login submissions returned HTTP 200 instead of the expected HTTP 429. Subsequent source code inspection identified independent failure counters across Gunicorn workers and incorrect counter reset logic. I modified both implementations to address these issues, although the corrections have not been tested in a new AWS deployment.
 - In I2, the Dashboard showed 9 active employees and 1 offboarded employee. James had console access disabled, no group membership, zero active keys, and the `Nimbus-DenyAll` policy. CloudTrail recorded the offboarding operations. The new-key alert was not verified for this run.
 - After cleanup, I verified that all five EC2 instances were terminated and the listed EBS volumes were gone. The lab buckets, users under `/nimbus/`, and the network resources flagged for follow-up were absent in direct checks. I removed the temporary IAM permissions created for the lab.
+
+## Code Defects and Corrections
+
+Following the instructor's announcement on November 24, 2026, I reviewed the supplied Lab 02 source code to identify implementation defects and potential security improvements. I modified four files to address the following issues.
+
+### 1. Incorrect IAM MFA policy
+
+**File:** `terraform/policies/Nimbus-RequireMFA.json.tftpl`
+
+The original policy contained three typographical errors across four locations.
+
+| Original code | Corrected code |
+| --- | --- |
+| `iam:EnableMFADe vice` | `iam:EnableMFADevice` |
+| `s ts:GetSessionToken` | `sts:GetSessionToken` |
+| `$$ {aws:username}` | `$${aws:username}` |
+
+I corrected all occurrences of these errors. The changes preserve the intended IAM permissions and ensure that the policy uses valid action names and the correct IAM policy variable syntax.
+
+### 2. Incorrect reset of failed login attempts
+
+**File:** `app/services/web/app.py`
+
+The original `_failed()` function did not reset the failed-attempt counter when the configured time window expired. Instead, it updated the timestamp while continuing to increment the previous counter.
+
+I modified the function to reset both the counter and its initial timestamp when the lockout window expires.
+
+This prevents previous failed attempts from incorrectly contributing to a new lockout period.
+
+### 3. Insufficient login error logging
+
+**File:** `app/services/web/app.py`
+
+During the lab, I experienced difficulties when attempting to log into the Nimbus web application. The original implementation displayed a generic "Invalid credentials" message without recording the underlying authentication error in the corresponding login handler.
+
+I modified the exception handler to record an additional `login_auth_error` event containing diagnostic information.
+
+The generic message displayed to the user remains unchanged. This improves troubleshooting without directly exposing internal authentication errors through the web interface. In a production environment, diagnostic messages should also be sanitized before logging.
+
+### 4. Insufficient MFA error logging
+
+**File:** `app/services/web/app.py`
+
+The original MFA exception handler had a similar limitation. Authentication failures were recorded without the underlying error details.
+
+I added an `mfa_auth_error` event to improve the visibility of MFA-related failures while preserving the original authentication flow.
+
+These additional logging events help distinguish initial login errors from MFA verification errors.
+
+### 5. Inconsistent login rate limiting across Gunicorn workers
+
+**File:** `terraform/templates/service.sh.tftpl`
+
+During H1, six failed login attempts returned HTTP 200 instead of the expected HTTP 429.
+
+The original Gunicorn configuration used two workers and two threads:
+
+`--workers 2 --threads 2`
+
+The failed-attempt counter is stored in a local Python dictionary. Therefore, separate worker processes maintain independent counters, which may explain the unexpected result.
+
+I changed the configuration to:
+
+`--workers 1 --threads 1`
+
+This provides a single process and thread for the lab's in-memory counter.
+
+This is a simplified solution suitable for the lab environment. Because the deployment template is shared, it also reduces concurrency for the other services using that template. In a production environment, a shared rate-limiting mechanism would be more appropriate.
+
+### 6. JWT validation does not fail closed
+
+**File:** `app/common/nimbus.py`
+
+The original implementation skipped administrator JWT validation when `cognito_auth.enabled()` returned false.
+
+I modified the authentication wrapper to reject requests with HTTP 401 when Cognito is not configured. I also added a `cognito_not_configured` security event.
+
+This change follows the fail-closed security principle and ensures that missing authentication configuration does not result in bypassing JWT validation.
+
+Other security layers, including mutual TLS and the internal service token, remain unchanged.
+
+### Summary of modified files
+
+| File | Modification |
+| --- | --- |
+| `terraform/policies/Nimbus-RequireMFA.json.tftpl` | Corrected IAM policy syntax and action names. |
+| `app/services/web/app.py` | Fixed the failed-attempt counter and improved login and MFA logging. |
+| `terraform/templates/service.sh.tftpl` | Modified Gunicorn worker and thread configuration. |
+| `app/common/nimbus.py` | Enforced fail-closed JWT authentication. |
+
+### Validation and limitations
+
+The original lab deployment, security checks, and resource cleanup were completed before this additional source code review.
+
+The modified files were reviewed for consistency with the intended corrections. However, I did not perform a new AWS deployment after applying these changes.
+
+Therefore, I cannot confirm that the modifications resolve the original login issue or that all automated tests pass. Some existing tests may require adjustments because JWT validation is now mandatory.
+
+The changes aim to correct specific implementation defects and improve security without redesigning the original Nimbus architecture.
 
 ## References
 
